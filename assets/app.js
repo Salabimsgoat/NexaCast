@@ -111,8 +111,8 @@ const state = {
   role: null,               // "host" | "viewer"
   presetId: gpu.preset,
   mode: "motion",           // motion | detail
-  room: null,
-  actions: null,
+  signal: null,
+  clientId: null,
   roomCode: null,
   live: false,
   liveSince: 0,
@@ -121,7 +121,7 @@ const state = {
   micStream: null,
   audioCtx: null,
   viewers: new Map(),       // peerId -> {name, data, call, quality, adaptive, stats...}
-  watch: { code: null, hostId: null, joined: false, hasStream: false, lastBytes: 0, lastAt: 0 },
+  watch: { code: null, hostId: null, pc: null, joined: false, hasStream: false, helloTimer: 0, lastBytes: 0, lastAt: 0 },
   statsTimer: 0,
   wakeLock: null,
 };
@@ -176,7 +176,7 @@ els.modeSegmented.addEventListener("click", (ev) => {
   for (const v of state.viewers.values()) applySenderParams(v);
 });
 
-/* ---------- transporte: malha WebRTC com sinalização redundante ---------- */
+/* ---------- transporte: WebRTC direto + sinalização no Supabase do Yuri ---------- */
 const ICE_CONFIG = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
@@ -210,37 +210,124 @@ const ICE_CONFIG = {
   rtcpMuxPolicy: "require",
 };
 
-function joinNexacastRoom(code) {
-  // Sinalização por vários brokers públicos ao mesmo tempo (redundância):
-  // se um cai ou demora, os outros apresentam host e espectadores.
-  return Trystero.joinRoom(
-    { appId: "salabimsgoat-nexacast", password: code, rtcConfig: ICE_CONFIG },
-    code
-  );
+/* Sinalização pelo Supabase Realtime do próprio Yuri (projeto da Bibliotheca,
+   chave publicável). Só apresenta host e espectadores; o vídeo vai direto
+   de PC pra PC e não passa por servidor nenhum. */
+const SUPABASE_RT = "wss://hnowtlwywxrhlfwhptfz.supabase.co/realtime/v1/websocket";
+const SUPABASE_KEY = "sb_publishable_x21un8hiWcpnhdC-weYQUA_lsIHjTQp";
+
+function randomId() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function makeActions(room) {
-  const [sendHello, onHello] = room.makeAction("hello");
-  const [sendState, onState] = room.makeAction("state");
-  const [sendQuality, onQuality] = room.makeAction("quality");
-  return { sendHello, onHello, sendState, onState, sendQuality, onQuality };
-}
-
-/* H.264 na frente (encode por hardware nas Intel), VP8 depois. */
-function preferH264(pc) {
-  if (!pc || pc.__nexacastCodecSet) return;
-  try {
-    const caps = RTCRtpSender.getCapabilities?.("video");
-    if (!caps?.codecs?.length) return;
-    const rank = (mime) => ({ "video/H264": 0, "video/VP8": 1, "video/VP9": 2, "video/AV1": 3 }[mime] ?? 4);
-    const ordered = [...caps.codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
-    for (const tr of pc.getTransceivers()) {
-      if (tr.sender?.track?.kind === "video" && tr.setCodecPreferences) {
-        tr.setCodecPreferences(ordered);
+class Signal {
+  constructor(code, onMessage, onReady) {
+    this.topic = "realtime:nexacast-" + code;
+    this.onMessage = onMessage;
+    this.onReady = onReady;
+    this.ref = 0;
+    this.closed = false;
+    this.ready = false;
+    this.queue = [];
+    this.connect();
+  }
+  connect() {
+    if (this.closed) return;
+    const ws = new WebSocket(`${SUPABASE_RT}?apikey=${SUPABASE_KEY}&vsn=1.0.0`);
+    this.ws = ws;
+    ws.onopen = () => {
+      ws.send(JSON.stringify({
+        topic: this.topic, event: "phx_join",
+        payload: { config: { broadcast: { self: false, ack: false }, presence: { key: "" } } },
+        ref: String(++this.ref),
+      }));
+      this.heartbeat = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: String(++this.ref) }));
+        }
+      }, 25000);
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg.event === "phx_reply" && msg.payload?.status === "ok" && !this.ready) {
+        this.ready = true;
+        log("Sinalização conectada.", "ok");
+        for (const queued of this.queue) this.rawSend(queued);
+        this.queue = [];
+        this.onReady?.();
+        return;
       }
+      if (msg.event === "broadcast" && msg.payload?.event === "sig") {
+        const data = msg.payload.payload;
+        if (data && data.from !== state.clientId && (!data.to || data.to === state.clientId)) {
+          this.onMessage(data);
+        }
+      }
+    };
+    ws.onclose = () => {
+      clearInterval(this.heartbeat);
+      this.ready = false;
+      if (!this.closed) {
+        log("Sinalização caiu; reconectando…", "warn");
+        setTimeout(() => this.connect(), 2500);
+      }
+    };
+    ws.onerror = () => { try { ws.close(); } catch (_) {} };
+  }
+  rawSend(data) {
+    this.ws.send(JSON.stringify({
+      topic: this.topic, event: "broadcast",
+      payload: { type: "broadcast", event: "sig", payload: data },
+      ref: String(++this.ref),
+    }));
+  }
+  send(kind, data = {}, to = null) {
+    const msg = { from: state.clientId, to, kind, ...data };
+    if (this.ready && this.ws?.readyState === WebSocket.OPEN) this.rawSend(msg);
+    else this.queue.push(msg);
+  }
+  close() {
+    this.closed = true;
+    clearInterval(this.heartbeat);
+    try { this.ws?.close(); } catch (_) {}
+  }
+}
+
+/* ---------- SDP: H.264 na frente (encode por hardware nas Intel), VP8 depois ---------- */
+function preferCodecs(sdp) {
+  try {
+    const lines = sdp.split(/\r\n/);
+    const mIndex = lines.findIndex((l) => l.startsWith("m=video "));
+    if (mIndex < 0) return sdp;
+    const payloads = lines[mIndex].split(" ").slice(3);
+    const codecOf = {};
+    for (const line of lines) {
+      const m = line.match(/^a=rtpmap:(\d+) ([A-Za-z0-9-]+)\//);
+      if (m) codecOf[m[1]] = m[2].toUpperCase();
     }
-    pc.__nexacastCodecSet = true;
-  } catch (_) { /* navegador sem setCodecPreferences: segue o padrão dele */ }
+    const rank = { H264: 0, VP8: 1, VP9: 2, AV1: 3 };
+    const isRtx = (pt) => codecOf[pt] === "RTX";
+    const aptOf = {};
+    for (const line of lines) {
+      const m = line.match(/^a=fmtp:(\d+) apt=(\d+)/);
+      if (m) aptOf[m[1]] = m[2];
+    }
+    const primaries = payloads.filter((pt) => !isRtx(pt));
+    primaries.sort((a, b) => (rank[codecOf[a]] ?? 4) - (rank[codecOf[b]] ?? 4));
+    const ordered = [];
+    for (const pt of primaries) {
+      ordered.push(pt);
+      for (const rtx of payloads.filter((x) => isRtx(x) && aptOf[x] === pt)) ordered.push(rtx);
+    }
+    for (const pt of payloads) if (!ordered.includes(pt)) ordered.push(pt);
+    lines[mIndex] = lines[mIndex].split(" ").slice(0, 3).join(" ") + " " + ordered.join(" ");
+    return lines.join("\r\n");
+  } catch (_) {
+    return sdp;
+  }
 }
 
 /* ---------- código da sala ---------- */
@@ -272,16 +359,15 @@ function parseRoomInput(raw) {
 
 /* ---------- HOST ---------- */
 function createRoom() {
-  if (state.room) return;
+  if (state.signal) return;
   state.role = "host";
+  state.clientId = randomId();
   els.btnCreateRoom.disabled = true;
   els.btnCreateRoom.textContent = "Criando sala…";
   setStatus("criando sala…");
   const code = makeRoomCode();
   state.roomCode = code;
-  const room = joinNexacastRoom(code);
-  state.room = room;
-  state.actions = makeActions(room);
+  state.signal = new Signal(code, onHostSignal, () => broadcastState());
 
   els.roomBox.hidden = false;
   els.roomLink.value = roomLinkFor(code);
@@ -293,43 +379,45 @@ function createRoom() {
   setStatus("sala aberta — aguardando você compartilhar", "ok");
   log("Sala criada. Manda o link pra quem vai assistir.", "ok");
   toast("Sala criada — copia o link e manda pra galera");
+}
 
-  room.onPeerJoin((peerId) => {
-    const viewer = ensureViewer(peerId);
-    log("Um espectador conectou; aguardando ele se apresentar…");
+function onHostSignal(msg) {
+  if (msg.kind === "hello") {
+    const viewer = ensureViewer(msg.from);
+    const isNew = viewer.name === "espectador" && !viewer.greeted;
+    viewer.greeted = true;
+    viewer.name = String(msg.name || "espectador").slice(0, 24) || "espectador";
+    if (["auto", "alta", "media", "baixa"].includes(msg.quality)) viewer.quality = msg.quality;
+    if (isNew) log(`${viewer.name} entrou na sala.`);
     renderViewers();
-    broadcastState(peerId);
+    broadcastState(msg.from);
     if (state.live) sendStreamToViewer(viewer);
-  });
-  room.onPeerLeave((peerId) => {
-    const viewer = state.viewers.get(peerId);
-    if (viewer && state.viewers.delete(peerId)) {
+  } else if (msg.kind === "quality") {
+    const viewer = ensureViewer(msg.from);
+    viewer.quality = ["auto", "alta", "media", "baixa"].includes(msg.q) ? msg.q : "auto";
+    applySenderParams(viewer);
+    log(`${viewer.name} pediu qualidade ${viewer.quality}.`);
+  } else if (msg.kind === "answer") {
+    const viewer = state.viewers.get(msg.from);
+    viewer?.pc?.setRemoteDescription({ type: "answer", sdp: msg.sdp }).catch(() => {});
+  } else if (msg.kind === "ice") {
+    const viewer = state.viewers.get(msg.from);
+    if (viewer?.pc && msg.candidate) viewer.pc.addIceCandidate(msg.candidate).catch(() => {});
+  } else if (msg.kind === "bye") {
+    const viewer = state.viewers.get(msg.from);
+    if (viewer && state.viewers.delete(msg.from)) {
+      try { viewer.pc?.close(); } catch (_) {}
       log(`${viewer.name} saiu.`);
       renderViewers();
     }
-  });
-  state.actions.onHello((msg, peerId) => {
-    const viewer = ensureViewer(peerId);
-    viewer.name = String(msg?.name || "espectador").slice(0, 24) || "espectador";
-    if (["auto", "alta", "media", "baixa"].includes(msg?.quality)) viewer.quality = msg.quality;
-    log(`${viewer.name} entrou na sala.`);
-    renderViewers();
-    broadcastState(peerId);
-    if (state.live) sendStreamToViewer(viewer);
-  });
-  state.actions.onQuality((msg, peerId) => {
-    const viewer = ensureViewer(peerId);
-    viewer.quality = ["auto", "alta", "media", "baixa"].includes(msg?.q) ? msg.q : "auto";
-    applySenderParams(viewer);
-    log(`${viewer.name} pediu qualidade ${viewer.quality}.`);
-  });
+  }
 }
 
 function ensureViewer(peerId) {
   let viewer = state.viewers.get(peerId);
   if (!viewer) {
     viewer = {
-      id: peerId, name: "espectador", quality: "auto", sentStream: false,
+      id: peerId, name: "espectador", quality: "auto", pc: null, greeted: false,
       adaptive: 0, cpuStreak: 0, calmStreak: 0, bwLevel: 0,
       lastBytes: 0, lastAt: 0, bitrate: 0, fps: 0, width: 0, height: 0,
       codec: "", encoder: "", hwEncoder: null, limitation: "none", rttMs: null,
@@ -352,32 +440,43 @@ function watchIce(pc, label) {
 
 function broadcastState(targetPeerId, extra = {}) {
   const msg = { live: state.live, preset: presetById(state.presetId).name, ...extra };
-  try {
-    if (targetPeerId) state.actions?.sendState(msg, targetPeerId);
-    else state.actions?.sendState(msg);
-  } catch (_) {}
+  state.signal?.send("state", msg, targetPeerId || null);
 }
 
-function sendStreamToViewer(viewer) {
-  if (!state.live || !state.sendStream || !state.room || viewer.sentStream) return;
-  viewer.sentStream = true;
-  try { state.room.addStream(state.sendStream, [viewer.id]); } catch (_) {}
-  const tune = () => {
-    const pc = state.room?.getPeers?.()[viewer.id];
-    watchIce(pc, viewer.name);
-    preferH264(pc);
-    applySenderParams(viewer);
+async function sendStreamToViewer(viewer) {
+  if (!state.live || !state.sendStream || !state.signal || viewer.pc) return;
+  const pc = new RTCPeerConnection(ICE_CONFIG);
+  viewer.pc = pc;
+  watchIce(pc, viewer.name);
+  for (const track of state.sendStream.getTracks()) pc.addTrack(track, state.sendStream);
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) state.signal?.send("ice", { candidate: ev.candidate.toJSON() }, viewer.id);
   };
-  tune();
-  setTimeout(tune, 700);
-  setTimeout(tune, 2200);
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed"].includes(pc.connectionState) && viewer.pc === pc) {
+      viewer.pc = null;
+      renderViewers();
+    }
+  };
+  try {
+    const offer = await pc.createOffer();
+    offer.sdp = preferCodecs(offer.sdp);
+    await pc.setLocalDescription(offer);
+    applySenderParams(viewer);
+    state.signal.send("offer", { sdp: pc.localDescription.sdp }, viewer.id);
+    log(`Enviando a tela pra ${viewer.name}…`);
+  } catch (err) {
+    log(`Não consegui ligar pra ${viewer.name}: ${err.message}`, "error");
+    viewer.pc = null;
+    try { pc.close(); } catch (_) {}
+  }
   renderViewers();
 }
 
 /* Parâmetros do encoder por espectador: teto de bitrate/FPS, escala e prioridade.
    É aqui que a HD 3000 respira: nada de fila acumulando, quadro atrasado é descartado. */
 function applySenderParams(viewer) {
-  const pc = state.room?.getPeers?.()[viewer.id];
+  const pc = viewer.pc;
   if (!pc || !state.sendStream) return;
   const p = presetById(state.presetId);
   const track = state.sendStream.getVideoTracks()[0];
@@ -427,7 +526,7 @@ function applySenderParams(viewer) {
 }
 
 async function startSharing() {
-  if (!state.room || state.live) return;
+  if (!state.signal || state.live) return;
   const p = presetById(state.presetId);
   els.btnShare.disabled = true;
   els.btnShare.textContent = "Escolhe a tela/janela…";
@@ -513,10 +612,10 @@ function stopSharing(reason) {
   if (!state.live && !state.captureStream) return;
   state.live = false;
   broadcastState(null, { ended: true });
-  if (state.room && state.sendStream) {
-    try { state.room.removeStream(state.sendStream); } catch (_) {}
+  for (const v of state.viewers.values()) {
+    try { v.pc?.close(); } catch (_) {}
+    v.pc = null;
   }
-  for (const v of state.viewers.values()) v.sentStream = false;
   for (const stream of [state.captureStream, state.micStream]) {
     stream?.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
   }
@@ -542,9 +641,9 @@ function stopSharing(reason) {
 
 function closeRoom() {
   stopSharing();
-  try { state.room?.leave(); } catch (_) {}
-  state.room = null;
-  state.actions = null;
+  state.signal?.send("bye");
+  state.signal?.close();
+  state.signal = null;
   state.viewers.clear();
   state.roomCode = null;
   state.role = null;
@@ -570,7 +669,7 @@ function renderViewers() {
   }
   for (const v of list) {
     const li = document.createElement("li");
-    const meta = v.sentStream
+    const meta = v.pc
       ? `${v.width ? v.width + "×" + v.height + " · " : ""}${v.fps ? Math.round(v.fps) + " fps · " : ""}${v.bitrate ? fmtMbps(v.bitrate) : "conectando…"}`
       : "na espera";
     li.innerHTML = `<span class="v-name"></span><span class="v-meta"></span>`;
@@ -579,9 +678,9 @@ function renderViewers() {
     els.viewerList.appendChild(li);
   }
   const p = presetById(state.presetId);
-  const total = list.filter((v) => v.sentStream).reduce((sum, v) => sum + (v.bitrate || p.bitrate), 0);
+  const total = list.filter((v) => v.pc).reduce((sum, v) => sum + (v.bitrate || p.bitrate), 0);
   els.uploadHint.textContent = state.live
-    ? `Upload da transmissão: ~${fmtMbps(total)} (${list.filter((v) => v.sentStream).length} assistindo × até ${fmtMbps(p.bitrate)}). Cada espectador é uma conexão direta do seu PC.`
+    ? `Upload da transmissão: ~${fmtMbps(total)} (${list.filter((v) => v.pc).length} assistindo × até ${fmtMbps(p.bitrate)}). Cada espectador é uma conexão direta do seu PC.`
     : `Cada espectador usa até ${fmtMbps(p.bitrate)} do seu upload no preset ${p.name}.`;
 }
 
@@ -609,111 +708,124 @@ function openWatch(code) {
 
 function startWatching() {
   const code = state.watch.code;
-  if (!code || state.room) return;
+  if (!code || state.signal) return;
+  state.clientId = randomId();
   els.btnWatch.disabled = true;
   els.btnWatch.textContent = "Conectando…";
   setStatus("conectando na sala…");
-  const room = joinNexacastRoom(code);
-  state.room = room;
-  state.actions = makeActions(room);
   const name = els.viewerName.value.trim() || "espectador";
-
-  const sayHello = (target) => {
-    try {
-      const msg = { name, quality: els.viewerQuality.value };
-      if (target) state.actions.sendHello(msg, target);
-      else state.actions.sendHello(msg);
-    } catch (_) {}
-  };
-  room.onPeerJoin((peerId) => {
-    log("Conectado com alguém da sala; me apresentando…");
-    sayHello(peerId);
-  });
-  room.onPeerLeave((peerId) => {
-    if (peerId === state.watch.hostId) {
-      state.watch.hostId = null;
-      state.watch.hasStream = false;
-      log("O host saiu da sala. Se ele voltar com o mesmo link, a tela reaparece.", "warn");
-      setStatus("aguardando o host…");
-      setStageEmpty("Host saiu", "Você continua na sala esperando ele voltar.");
-      els.liveBadge.hidden = true;
-      els.stageStats.hidden = true;
+  const sayHello = () => state.signal?.send("hello", { name, quality: els.viewerQuality.value });
+  state.signal = new Signal(code, onViewerSignal, sayHello);
+  sayHello();
+  let tries = 0;
+  state.watch.helloTimer = setInterval(() => {
+    tries++;
+    if (state.watch.joined || state.role !== "viewer" || !state.signal) {
+      clearInterval(state.watch.helloTimer);
+      return;
     }
-  });
-  state.actions.onState((msg, peerId) => {
-    state.watch.hostId = peerId;
+    if (tries === 8) {
+      log("Ainda não achei o host: ele pode não ter criado a sala ainda, ou o link está errado. Continuo tentando…", "warn");
+      setStatus("aguardando o host…");
+    }
+    sayHello();
+  }, 4000);
+}
+
+async function onViewerSignal(msg) {
+  if (msg.kind === "state") {
+    state.watch.hostId = msg.from;
     if (!state.watch.joined) {
       state.watch.joined = true;
       els.btnWatch.hidden = true;
       els.watchControls.hidden = false;
       log("Você entrou na sala.", "ok");
     }
-    if (msg?.ended) {
+    if (msg.ended) {
       state.watch.hasStream = false;
+      try { state.watch.pc?.close(); } catch (_) {}
+      state.watch.pc = null;
       log("O host encerrou a transmissão. Você continua na sala.", "warn");
       setStatus("na sala — host fora do ar", "ok");
       setStageEmpty("Transmissão encerrada", "Se o host voltar, a tela reaparece aqui sem recarregar.");
       els.stageStats.hidden = true;
       els.liveBadge.hidden = true;
-    } else if (msg?.live) {
+    } else if (msg.live) {
       setStatus("ao vivo", "live");
       if (!state.watch.hasStream) log(`Host ao vivo (${msg.preset || ""}). Conectando o vídeo…`);
     } else if (!state.watch.hasStream) {
       setStatus("na sala — aguardando a tela", "ok");
       setStageEmpty("Você está na sala", "Assim que o host compartilhar a tela, ela aparece aqui automaticamente.");
     }
-  });
-  room.onPeerStream((remote, peerId) => {
-    state.watch.hostId = peerId;
-    state.watch.hasStream = true;
-    state.watch.joined = true;
-    els.btnWatch.hidden = true;
-    els.watchControls.hidden = false;
-    els.video.srcObject = remote;
-    els.video.muted = false;
-    els.video.volume = Number(els.viewerVolume.value) / 100;
-    els.stageEmpty.hidden = true;
-    els.stageControls.hidden = false;
-    els.liveBadge.hidden = false;
-    els.stageStats.hidden = false;
-    state.liveSince = Date.now();
-    els.video.play().then(() => {
-      els.btnSound.hidden = true;
-      log("Assistindo. Bom jogo!", "ok");
-    }).catch(() => {
-      els.video.muted = true;
-      els.btnSound.hidden = false;
-      els.video.play().catch(() => {});
-      log("Vídeo entrou mudo (regra do navegador). Aperta “Ativar som”.", "warn");
-    });
-    setStatus("assistindo ao vivo", "live");
-    document.title = "● Assistindo — NexaCast";
-    watchIce(room.getPeers?.()[peerId], "Vídeo");
-    startStatsLoop();
-  });
-  // Se o host já estava na sala antes de você, o hello inicial cobre;
-  // repete algumas vezes até ele responder.
-  sayHello();
-  let tries = 0;
-  const helloTimer = setInterval(() => {
-    tries++;
-    if (state.watch.joined || state.role !== "viewer" || !state.room || tries > 10) {
-      clearInterval(helloTimer);
-      if (!state.watch.joined && state.role === "viewer" && state.room) {
-        log("Ainda não achei o host: ele pode não ter criado a sala ainda, ou o link está errado. Continuo tentando…", "warn");
-        setStatus("aguardando o host…");
-      }
-      return;
+  } else if (msg.kind === "offer") {
+    state.watch.hostId = msg.from;
+    try { state.watch.pc?.close(); } catch (_) {}
+    const pc = new RTCPeerConnection(ICE_CONFIG);
+    state.watch.pc = pc;
+    watchIce(pc, "Vídeo");
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) state.signal?.send("ice", { candidate: ev.candidate.toJSON() }, msg.from);
+    };
+    pc.ontrack = (ev) => showRemoteStream(ev.streams[0] || new MediaStream([ev.track]));
+    await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+    const answer = await pc.createAnswer();
+    answer.sdp = preferCodecs(answer.sdp);
+    await pc.setLocalDescription(answer);
+    state.signal.send("answer", { sdp: pc.localDescription.sdp }, msg.from);
+  } else if (msg.kind === "ice") {
+    if (state.watch.pc && msg.candidate) {
+      state.watch.pc.addIceCandidate(msg.candidate).catch(() => {});
     }
-    sayHello();
-  }, 4000);
+  } else if (msg.kind === "bye") {
+    if (msg.from === state.watch.hostId) {
+      state.watch.hostId = null;
+      state.watch.hasStream = false;
+      try { state.watch.pc?.close(); } catch (_) {}
+      state.watch.pc = null;
+      log("O host saiu da sala. Se ele voltar com o mesmo link, a tela reaparece.", "warn");
+      setStatus("aguardando o host…");
+      setStageEmpty("Host saiu", "Você continua na sala esperando ele voltar.");
+      els.liveBadge.hidden = true;
+      els.stageStats.hidden = true;
+    }
+  }
+}
+
+function showRemoteStream(remote) {
+  if (!remote) return;
+  state.watch.hasStream = true;
+  state.watch.joined = true;
+  els.btnWatch.hidden = true;
+  els.watchControls.hidden = false;
+  if (els.video.srcObject !== remote) els.video.srcObject = remote;
+  els.video.muted = false;
+  els.video.volume = Number(els.viewerVolume.value) / 100;
+  els.stageEmpty.hidden = true;
+  els.stageControls.hidden = false;
+  els.liveBadge.hidden = false;
+  els.stageStats.hidden = false;
+  state.liveSince = Date.now();
+  els.video.play().then(() => {
+    els.btnSound.hidden = true;
+    log("Assistindo. Bom jogo!", "ok");
+  }).catch(() => {
+    els.video.muted = true;
+    els.btnSound.hidden = false;
+    els.video.play().catch(() => {});
+    log("Vídeo entrou mudo (regra do navegador). Aperta “Ativar som”.", "warn");
+  });
+  setStatus("assistindo ao vivo", "live");
+  document.title = "● Assistindo — NexaCast";
+  startStatsLoop();
 }
 
 function leaveWatch() {
-  try { state.room?.leave(); } catch (_) {}
-  state.room = null;
-  state.actions = null;
-  state.watch = { code: null, hostId: null, joined: false, hasStream: false, lastBytes: 0, lastAt: 0 };
+  clearInterval(state.watch.helloTimer);
+  state.signal?.send("bye");
+  state.signal?.close();
+  state.signal = null;
+  try { state.watch.pc?.close(); } catch (_) {}
+  state.watch = { code: null, hostId: null, pc: null, joined: false, hasStream: false, helloTimer: 0, lastBytes: 0, lastAt: 0 };
   state.role = null;
   els.btnWatch.hidden = false;
   els.btnWatch.disabled = false;
@@ -744,7 +856,7 @@ async function tickStats() {
   if (state.role === "host" && state.live) {
     let totalBitrate = 0, main = null;
     for (const v of state.viewers.values()) {
-      const pc = state.room?.getPeers?.()[v.id];
+      const pc = v.pc;
       if (!pc) continue;
       try {
         const stats = await pc.getStats();
@@ -784,8 +896,8 @@ async function tickStats() {
     }
     renderViewers();
   }
-  if (state.role === "viewer" && state.watch.hostId && state.room?.getPeers?.()[state.watch.hostId]) {
-    const pc = state.room.getPeers()[state.watch.hostId];
+  if (state.role === "viewer" && state.watch.pc) {
+    const pc = state.watch.pc;
     try {
       const stats = await pc.getStats();
       const codecs = new Map();
@@ -815,7 +927,7 @@ async function tickStats() {
 /* Se a CPU/GPU ou a internet apertarem por alguns segundos, desce um degrau
    (escala/bitrate) sem renegociar; quando folga por ~30 s, sobe de volta. */
 function adaptViewer(v) {
-  if (!v.sentStream) return;
+  if (!v.pc) return;
   if (v.limitation === "cpu") {
     v.cpuStreak++; v.calmStreak = 0;
     if (v.cpuStreak >= 3 && v.adaptive < 3) {
@@ -862,7 +974,7 @@ els.viewerVolume.addEventListener("input", () => {
   if (els.video.volume > 0) { els.video.muted = false; els.btnSound.hidden = true; }
 });
 els.viewerQuality.addEventListener("change", () => {
-  try { state.actions?.sendQuality({ q: els.viewerQuality.value }, state.watch.hostId || undefined); } catch (_) {}
+  state.signal?.send("quality", { q: els.viewerQuality.value }, state.watch.hostId);
   log("Qualidade pedida: " + els.viewerQuality.selectedOptions[0].textContent + ".");
 });
 
@@ -917,14 +1029,15 @@ els.btnCopyLink.addEventListener("click", async () => {
   }
 });
 window.addEventListener("beforeunload", () => {
-  try { state.room?.leave(); } catch (_) {}
+  state.signal?.send("bye");
+  state.signal?.close();
 });
 
 /* ---------- início ---------- */
 renderPresets();
 log(`GPU: ${gpu.renderer}.`);
 log(gpu.rec);
-if (!window.Trystero) {
+if (!window.RTCPeerConnection) {
   log("A biblioteca de conexão não carregou. Recarrega a página.", "error");
   setStatus("erro ao carregar", "live");
 }
@@ -972,11 +1085,13 @@ if (new URLSearchParams(location.search).get("teste") === "1") {
     .then((offer) => pc.setLocalDescription(offer))
     .catch((err) => log("Autoteste: erro ao iniciar (" + err.message + ").", "error"));
   setTimeout(finish, 10000);
-  try {
-    const client = window.mqtt?.connect("wss://broker.hivemq.com:8884/mqtt", { connectTimeout: 8000 });
-    client?.on("connect", () => { log("Autoteste: sinalização alcançável.", "ok"); client.end(true); });
-    client?.on("error", (err) => log("Autoteste: sinalização bloqueada (" + err.message + ").", "error"));
-  } catch (err) {
-    log("Autoteste: sinalização bloqueada (" + err.message + ").", "error");
-  }
+  state.clientId = randomId();
+  const diag = new Signal("diagnostico", () => {}, () => {
+    log("Autoteste: sinalização alcançável.", "ok");
+    diag.close();
+  });
+  setTimeout(() => {
+    if (!diag.ready) log("Autoteste: sinalização não respondeu em 8 s.", "error");
+    diag.close();
+  }, 8000);
 }

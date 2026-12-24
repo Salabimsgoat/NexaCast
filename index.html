@@ -157,14 +157,6 @@
 
 <div class="toast" id="toast" hidden></div>
 
-<script src="assets/mqtt.min.js"></script>
-<script type="importmap">{"imports":{"mqtt":"./assets/mqtt-shim.js"}}</script>
-<script type="module">
-import {joinRoom, selfId} from "./assets/trystero/mqtt.js";
-window.Trystero = {joinRoom, selfId};
-const s = document.createElement("script");
-s.src = "assets/app.js";
-document.body.appendChild(s);
-</script>
+<script src="assets/app.js"></script>
 </body>
 </html>

@@ -39,10 +39,10 @@ Full HD 1080p30 · Full HD 60 1080p60.
 - O vídeo vai **direto do PC do host para cada espectador** via WebRTC (P2P).
   Cada espectador usa o upload do host e um encode: numa HD 3000, 1–3
   espectadores é o ponto liso.
-- A **sinalização** (apresentar host e espectadores) usa vários brokers
-  públicos ao mesmo tempo (Trystero/MQTT, com redundância). Eles não veem o
-  vídeo. Se a rede bloquear a conexão direta (NAT/CGNAT), relays **TURN**
-  públicos (inclusive nas portas 80/443) podem carregar o tráfego.
+- A **sinalização** (apresentar host e espectadores) usa o Supabase Realtime
+  do projeto da Bibliotheca. Ele não vê o vídeo. Se a rede bloquear a conexão
+  direta (NAT/CGNAT), relays **TURN** públicos (inclusive nas portas 80/443)
+  podem carregar o tráfego.
 - Áudio da tela depende do navegador/sistema: compartilhar uma **aba** no
   Chrome/Edge traz o áudio dela; no Linux, o portal de captura costuma não
   entregar o som do sistema — nesse caso, ligue o microfone.
@@ -62,6 +62,4 @@ Captura de tela exige contexto seguro (HTTPS ou localhost).
 
 ## Licença
 
-MIT. As bibliotecas vendorizadas (Trystero em `assets/trystero/`, MQTT.js em
-`assets/mqtt.min.js`) mantêm suas licenças nos arquivos e em
-`assets/TRYSTERO-LICENSE.txt`.
+MIT.
