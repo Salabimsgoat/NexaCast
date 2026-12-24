@@ -246,10 +246,30 @@ function newPeer(id) {
       iceServers: [
         { urls: "stun:stun.l.google.com:19302" },
         { urls: "stun:stun.cloudflare.com:3478" },
+        { urls: "stun:openrelay.metered.ca:80" },
         {
-          urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"],
+          // Relay público do PeerJS (UDP e TCP).
+          urls: [
+            "turn:eu-0.turn.peerjs.com:3478",
+            "turn:us-0.turn.peerjs.com:3478",
+            "turn:eu-0.turn.peerjs.com:3478?transport=tcp",
+            "turn:us-0.turn.peerjs.com:3478?transport=tcp",
+          ],
           username: "peerjs",
           credential: "peerjsp",
+        },
+        {
+          // OpenRelay (Metered): relay nas portas 80/443, UDP/TCP/TLS —
+          // atravessa rede que bloqueia UDP e porta 3478.
+          urls: [
+            "turn:openrelay.metered.ca:80",
+            "turn:openrelay.metered.ca:443",
+            "turn:openrelay.metered.ca:80?transport=tcp",
+            "turn:openrelay.metered.ca:443?transport=tcp",
+            "turns:openrelay.metered.ca:443?transport=tcp",
+          ],
+          username: "openrelayproject",
+          credential: "openrelayproject",
         },
       ],
       iceCandidatePoolSize: 4,
@@ -665,9 +685,21 @@ function connectToHost() {
   state.watch.connectTimer = setTimeout(() => {
     if (state.watch.data === data && !data.open && state.role === "viewer") {
       const ice = data.peerConnection?.iceConnectionState || "sem ICE";
+      state.watch.attempts = (state.watch.attempts || 0) + 1;
       log(`A conexão com a sala demorou (ICE: ${ice}). Tentando de novo…`, "warn");
       try { data.close(); } catch (_) {}
       if (state.watch.data === data) state.watch.data = null;
+      if (state.watch.attempts >= 2 && state.peer) {
+        // Reconectar no mesmo peer pode repetir o mesmo caminho morto:
+        // destrói e nasce um peer novo, com candidatos frescos.
+        log("Recriando a conexão do zero…");
+        try { state.peer.destroy(); } catch (_) {}
+        state.peer = null;
+        state.watch.attempts = 0;
+        els.btnWatch.disabled = false;
+        startWatching();
+        return;
+      }
       scheduleWatchRetry();
     }
   }, 15000);
@@ -1010,6 +1042,20 @@ if (new URLSearchParams(location.search).get("teste") === "1" && window.Peer) {
     diagViewer.on("open", () => {
       log("Autoteste: espectador de teste registrado; conectando…");
       const conn = diagViewer.connect(diagId, { reliable: true });
+      const seenCand = new Set();
+      const candTimer = setInterval(() => {
+        const pc = conn.peerConnection;
+        if (!pc) return;
+        pc.onicecandidate = (ev) => {
+          if (!ev.candidate) return;
+          const key = ev.candidate.type + "/" + ev.candidate.protocol;
+          if (!seenCand.has(key)) {
+            seenCand.add(key);
+            log("Autoteste: candidato " + key + " encontrado.");
+          }
+        };
+        clearInterval(candTimer);
+      }, 300);
       conn.on("open", () => {
         log("Autoteste: canal aberto (ICE " + (conn.peerConnection?.iceConnectionState || "?") + "); mandando ping…");
         conn.send("ping");
