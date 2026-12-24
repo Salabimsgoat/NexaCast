@@ -300,6 +300,7 @@ function onViewerData(data) {
     state.viewers.set(id, viewer);
   }
   viewer.data = data;
+  data.on("open", () => watchIce(data.peerConnection, "Espectador"));
   data.on("data", (msg) => {
     if (!msg || typeof msg !== "object") return;
     if (msg.t === "watch") {
@@ -325,6 +326,16 @@ function onViewerData(data) {
   };
   data.on("close", drop);
   data.on("error", drop);
+}
+
+function watchIce(pc, label) {
+  if (!pc || pc.__nexacastIceWatched) return;
+  pc.__nexacastIceWatched = true;
+  pc.addEventListener("iceconnectionstatechange", () => {
+    const s = pc.iceConnectionState;
+    if (s === "failed") log(`${label}: a rede bloqueou a conexão direta e o relay não respondeu (ICE failed).`, "error");
+    else if (s === "disconnected") log(`${label}: conexão instável (ICE disconnected), tentando recuperar…`, "warn");
+  });
 }
 
 function sendToViewer(viewer, msg) {
@@ -607,6 +618,11 @@ function startWatching() {
       }
     });
     state.peer.on("open", () => connectToHost());
+    setTimeout(() => {
+      if (state.role === "viewer" && state.peer && !state.peer.open && !state.watch.joined) {
+        log("A sinalização demorou pra responder. Recarrega a página se não entrar em alguns segundos.", "warn");
+      }
+    }, 15000);
   } else {
     connectToHost();
   }
@@ -625,7 +641,20 @@ function connectToHost() {
   if (!state.peer?.open || state.watch.data?.open) return;
   const data = state.peer.connect(hostPeerId(state.watch.code), { reliable: true });
   state.watch.data = data;
+  // Se o canal não abrir (NAT/rede segurando), não fica preso em "Conectando…":
+  // fecha e tenta de novo sozinho.
+  clearTimeout(state.watch.connectTimer);
+  state.watch.connectTimer = setTimeout(() => {
+    if (state.watch.data === data && !data.open && state.role === "viewer") {
+      const ice = data.peerConnection?.iceConnectionState || "sem ICE";
+      log(`A conexão com a sala demorou (ICE: ${ice}). Tentando de novo…`, "warn");
+      try { data.close(); } catch (_) {}
+      if (state.watch.data === data) state.watch.data = null;
+      scheduleWatchRetry();
+    }
+  }, 15000);
   data.on("open", () => {
+    clearTimeout(state.watch.connectTimer);
     state.watch.joined = true;
     const name = els.viewerName.value.trim() || "espectador";
     data.send({ t: "watch", name });
@@ -673,6 +702,7 @@ function onIncomingCall(call) {
   if (state.watch.call) { try { state.watch.call.close(); } catch (_) {} }
   state.watch.call = call;
   call.answer(undefined, { sdpTransform: preferCodecs });
+  setTimeout(() => watchIce(call.peerConnection, "Vídeo"), 800);
   call.on("stream", (remote) => {
     els.video.srcObject = remote;
     els.video.muted = false;
