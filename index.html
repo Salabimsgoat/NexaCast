@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NexaCast — transmitir tela liso, até em HD 3000</title>
+<meta name="description" content="Sala de transmissão de tela por link, direto do seu PC, otimizada para GPUs antigas como Intel HD 3000 e para GPUs novas.">
+<meta name="theme-color" content="#0a0614">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="./" aria-label="NexaCast — início">
+    <span class="brand-mark" aria-hidden="true"><span></span></span>
+    <span class="brand-name">Nexa<strong>Cast</strong></span>
+  </a>
+  <div class="topbar-right">
+    <span class="chip chip-gpu" id="gpuChip" title="GPU detectada neste navegador">detectando GPU…</span>
+    <span class="chip chip-status" id="statusChip"><i class="dot"></i><span id="statusText">pronto</span></span>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="stage-wrap">
+    <div class="stage" id="stage">
+      <video id="stageVideo" playsinline></video>
+      <div class="stage-empty" id="stageEmpty">
+        <div class="stage-empty-mark" aria-hidden="true"><span></span></div>
+        <h1 id="stageTitle">Sua tela, lisa em qualquer GPU</h1>
+        <p id="stageSubtitle">Crie uma sala, compartilhe o link e transmita direto do seu PC — sem conta, sem instalar nada, sem servidor de vídeo no meio.</p>
+        <ul class="stage-points">
+          <li><strong>HD 3000 primeiro:</strong> preset leve, H.264 na frente e adaptação automática quando a CPU aperta.</li>
+          <li><strong>GPU nova também:</strong> até 1080p60 quando o hardware aguenta.</li>
+          <li><strong>Link é a chave:</strong> só quem tem o link entra; parou a transmissão, a sala morre.</li>
+        </ul>
+      </div>
+      <div class="stage-live-badge" id="liveBadge" hidden><i class="dot dot-live"></i>AO VIVO <span id="liveTimer">00:00</span></div>
+      <div class="stage-stats" id="stageStats" hidden></div>
+      <div class="stage-controls" id="stageControls" hidden>
+        <button class="btn btn-ghost btn-small" id="btnSound" type="button">Ativar som</button>
+        <button class="btn btn-ghost btn-small" id="btnPip" type="button">Mini janela</button>
+        <button class="btn btn-ghost btn-small" id="btnFullscreen" type="button">Tela cheia</button>
+      </div>
+    </div>
+    <p class="stage-note" id="stageNote">O vídeo vai direto do PC de quem transmite para quem assiste (WebRTC). A sinalização só apresenta os dois lados; se a rede bloquear a conexão direta, um relay TURN pode carregar o tráfego.</p>
+  </section>
+
+  <aside class="panel">
+    <!-- HOME -->
+    <section class="view" id="viewHome">
+      <h2>Transmitir ou assistir?</h2>
+      <button class="btn btn-primary btn-big" id="btnGoHost" type="button">Criar sala e transmitir</button>
+      <div class="divider"><span>ou entrar numa sala</span></div>
+      <label class="field">
+        <span>Link ou código da sala</span>
+        <input id="joinInput" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="cole o link que te mandaram">
+      </label>
+      <button class="btn btn-secondary btn-big" id="btnJoin" type="button">Entrar na sala</button>
+      <p class="hint" id="joinHint">Quem transmite gera o link. Quem assiste só abre e aperta assistir — sem conta.</p>
+    </section>
+
+    <!-- HOST -->
+    <section class="view" id="viewHost" hidden>
+      <div class="view-head">
+        <h2>Transmitir tela</h2>
+        <button class="btn btn-ghost btn-small" id="btnHostBack" type="button">Voltar</button>
+      </div>
+
+      <div class="gpu-box" id="gpuBox">
+        <span class="gpu-label">GPU detectada</span>
+        <strong id="gpuName">—</strong>
+        <span class="gpu-rec" id="gpuRec"></span>
+      </div>
+
+      <h3>Qualidade</h3>
+      <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="Qualidade da transmissão"></div>
+
+      <h3>Tipo de conteúdo</h3>
+      <div class="segmented" id="modeSegmented" role="radiogroup" aria-label="Tipo de conteúdo">
+        <button type="button" data-mode="motion" class="seg is-active">Jogo / movimento</button>
+        <button type="button" data-mode="detail" class="seg">Texto / código</button>
+      </div>
+      <p class="hint" id="modeHint">Prioriza FPS: se apertar, a resolução cai antes do movimento travar.</p>
+
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="optSystemAudio" checked><span>Áudio da tela/aba</span></label>
+        <label class="toggle"><input type="checkbox" id="optMic"><span>Microfone junto</span></label>
+      </div>
+
+      <div class="room-box" id="roomBox" hidden>
+        <span class="gpu-label">Link da sala — manda pra quem vai assistir</span>
+        <div class="room-link-row">
+          <input id="roomLink" type="text" readonly spellcheck="false">
+          <button class="btn btn-secondary" id="btnCopyLink" type="button">Copiar</button>
+        </div>
+        <span class="hint">Código: <strong id="roomCode">—</strong> · quem tiver o link assiste. Parar a transmissão mata a sala.</span>
+      </div>
+
+      <button class="btn btn-primary btn-big" id="btnCreateRoom" type="button">1 · Criar sala e gerar link</button>
+      <button class="btn btn-primary btn-big" id="btnShare" type="button" hidden>2 · Compartilhar tela e entrar ao vivo</button>
+      <button class="btn btn-danger btn-big" id="btnStop" type="button" hidden>Parar transmissão</button>
+
+      <div class="viewers-box" id="viewersBox" hidden>
+        <h3>Assistindo <span class="count" id="viewerCount">0</span></h3>
+        <ul class="viewer-list" id="viewerList"></ul>
+        <p class="hint" id="uploadHint"></p>
+      </div>
+    </section>
+
+    <!-- WATCH -->
+    <section class="view" id="viewWatch" hidden>
+      <div class="view-head">
+        <h2>Assistir</h2>
+        <button class="btn btn-ghost btn-small" id="btnWatchBack" type="button">Sair</button>
+      </div>
+      <p class="hint">Sala <strong id="watchCode">—</strong></p>
+      <label class="field">
+        <span>Seu nome na sala (opcional)</span>
+        <input id="viewerName" type="text" maxlength="24" autocomplete="off" placeholder="ex.: mimas">
+      </label>
+      <button class="btn btn-primary btn-big" id="btnWatch" type="button">Assistir agora</button>
+      <div class="watch-controls" id="watchControls" hidden>
+        <label class="field">
+          <span>Qualidade pra você</span>
+          <select id="viewerQuality">
+            <option value="auto" selected>Automática (recomendado)</option>
+            <option value="alta">Alta — como o host mandou</option>
+            <option value="media">Média — economiza internet</option>
+            <option value="baixa">Baixa — PC/internet fraca</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Volume</span>
+          <input id="viewerVolume" type="range" min="0" max="100" value="100">
+        </label>
+      </div>
+      <p class="hint" id="watchHint">Se o host ainda não entrou ao vivo, você fica na espera e a tela aparece sozinha quando começar.</p>
+    </section>
+
+    <div class="log-box">
+      <h3>Estado</h3>
+      <ul class="log" id="log"></ul>
+    </div>
+  </aside>
+</main>
+
+<footer class="footer">
+  <span>NexaCast · WebRTC direto entre PCs · feito pra rodar liso até numa Intel HD 3000</span>
+  <a href="https://github.com/Salabimsgoat/NexaCast" target="_blank" rel="noopener">código no GitHub</a>
+</footer>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="assets/peerjs.min.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
