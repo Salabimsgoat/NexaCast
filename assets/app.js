@@ -972,4 +972,11 @@ if (new URLSearchParams(location.search).get("teste") === "1") {
     .then((offer) => pc.setLocalDescription(offer))
     .catch((err) => log("Autoteste: erro ao iniciar (" + err.message + ").", "error"));
   setTimeout(finish, 10000);
+  try {
+    const client = window.mqtt?.connect("wss://broker.hivemq.com:8884/mqtt", { connectTimeout: 8000 });
+    client?.on("connect", () => { log("Autoteste: sinalização alcançável.", "ok"); client.end(true); });
+    client?.on("error", (err) => log("Autoteste: sinalização bloqueada (" + err.message + ").", "error"));
+  } catch (err) {
+    log("Autoteste: sinalização bloqueada (" + err.message + ").", "error");
+  }
 }
