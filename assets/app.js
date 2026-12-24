@@ -252,6 +252,9 @@ class Signal {
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg.event === "phx_reply" && msg.payload?.status === "error") {
+        log("Sinalização recusou a entrada: " + JSON.stringify(msg.payload.response || {}).slice(0, 160), "error");
+      }
       if (msg.event === "phx_reply" && msg.payload?.status === "ok" && !this.ready) {
         this.ready = true;
         log("Sinalização conectada.", "ok");
@@ -267,11 +270,11 @@ class Signal {
         }
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       clearInterval(this.heartbeat);
       this.ready = false;
       if (!this.closed) {
-        log("Sinalização caiu; reconectando…", "warn");
+        log(`Sinalização caiu (código ${ev.code}${ev.reason ? ": " + ev.reason : ""}); reconectando…`, "warn");
         setTimeout(() => this.connect(), 2500);
       }
     };
