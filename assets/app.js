@@ -954,3 +954,48 @@ if (salaParam) {
   const code = parseRoomInput(salaParam);
   if (code) openWatch(code);
 }
+
+/* Autoteste (?teste=1): dois peers nesta aba trocam uma mensagem pela mesma
+   sinalização/rede da transmissão. Separa "rede bloqueia WebRTC" de bug do site. */
+if (new URLSearchParams(location.search).get("teste") === "1" && window.Peer) {
+  setStatus("autoteste de conexão…");
+  log("Autoteste: criando host e espectador de teste nesta aba…");
+  const diagId = "nexacast-diag-" + makeRoomCode();
+  const diagHost = newPeer(diagId);
+  let diagDone = false;
+  const diagFinish = (ok, msg) => {
+    if (diagDone) return;
+    diagDone = true;
+    log(msg, ok ? "ok" : "error");
+    setStatus(ok ? "autoteste OK" : "autoteste falhou", ok ? "ok" : "live");
+    document.title = (ok ? "AUTOTESTE OK" : "AUTOTESTE FALHOU") + " — NexaCast";
+    try { diagHost.destroy(); } catch (_) {}
+  };
+  diagHost.on("error", (e) => diagFinish(false, "Autoteste: erro no host de teste (" + e.type + ")."));
+  diagHost.on("connection", (conn) => {
+    log("Autoteste: host recebeu a conexão do espectador.");
+    conn.on("data", (m) => { if (m === "ping") conn.send("pong"); });
+  });
+  diagHost.on("open", () => {
+    log("Autoteste: host de teste registrado na sinalização.");
+    const diagViewer = newPeer();
+    diagViewer.on("error", (e) => diagFinish(false, "Autoteste: erro no espectador de teste (" + e.type + ")."));
+    diagViewer.on("open", () => {
+      log("Autoteste: espectador de teste registrado; conectando…");
+      const conn = diagViewer.connect(diagId, { reliable: true });
+      conn.on("open", () => {
+        log("Autoteste: canal aberto (ICE " + (conn.peerConnection?.iceConnectionState || "?") + "); mandando ping…");
+        conn.send("ping");
+      });
+      conn.on("data", (m) => {
+        if (m === "pong") {
+          diagFinish(true, "Autoteste OK: sinalização + canal direto funcionando neste navegador/rede.");
+          try { diagViewer.destroy(); } catch (_) {}
+        }
+      });
+      setTimeout(() => {
+        if (!diagDone) diagFinish(false, "Autoteste: canal não abriu em 25 s (ICE " + (conn.peerConnection?.iceConnectionState || "?") + "). Esta rede/navegador pode bloquear WebRTC.");
+      }, 25000);
+    });
+  });
+}
