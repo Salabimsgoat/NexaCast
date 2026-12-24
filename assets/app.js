@@ -1097,4 +1097,20 @@ if (new URLSearchParams(location.search).get("teste") === "1") {
     if (!diag.ready) log("Autoteste: sinalização não respondeu em 8 s.", "error");
     diag.close();
   }, 8000);
+  const probes = [
+    ["broker HiveMQ", "wss://broker.hivemq.com:8884/mqtt", "mqtt"],
+    ["broker EMQX", "wss://broker.emqx.io:8084/mqtt", "mqtt"],
+    ["relay Nostr", "wss://relay.damus.io", null],
+    ["PeerJS", "wss://0.peerjs.com/peerjs?key=peerjs&id=nexacast-diag-" + randomId() + "&token=" + randomId(), null],
+  ];
+  for (const [label, url, proto] of probes) {
+    try {
+      const ws = proto ? new WebSocket(url, proto) : new WebSocket(url);
+      const timer = setTimeout(() => { log(`Autoteste: ${label} sem resposta.`, "warn"); try { ws.close(); } catch (_) {} }, 8000);
+      ws.onopen = () => { clearTimeout(timer); log(`Autoteste: ${label} alcançável.`, "ok"); try { ws.close(); } catch (_) {} };
+      ws.onerror = () => { clearTimeout(timer); log(`Autoteste: ${label} bloqueado.`, "error"); };
+    } catch (err) {
+      log(`Autoteste: ${label} bloqueado (${err.message}).`, "error");
+    }
+  }
 }
