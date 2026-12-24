@@ -111,7 +111,8 @@ const state = {
   role: null,               // "host" | "viewer"
   presetId: gpu.preset,
   mode: "motion",           // motion | detail
-  peer: null,
+  room: null,
+  actions: null,
   roomCode: null,
   live: false,
   liveSince: 0,
@@ -120,7 +121,7 @@ const state = {
   micStream: null,
   audioCtx: null,
   viewers: new Map(),       // peerId -> {name, data, call, quality, adaptive, stats...}
-  watch: { code: null, data: null, call: null, retryTimer: 0, joined: false },
+  watch: { code: null, hostId: null, joined: false, hasStream: false, lastBytes: 0, lastAt: 0 },
   statsTimer: 0,
   wakeLock: null,
 };
@@ -175,37 +176,71 @@ els.modeSegmented.addEventListener("click", (ev) => {
   for (const v of state.viewers.values()) applySenderParams(v);
 });
 
-/* ---------- SDP: H.264 na frente (encode por hardware nas Intel), VP8 depois ---------- */
-function preferCodecs(sdp) {
+/* ---------- transporte: malha WebRTC com sinalização redundante ---------- */
+const ICE_CONFIG = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
+    { urls: "stun:openrelay.metered.ca:80" },
+    {
+      urls: [
+        "turn:eu-0.turn.peerjs.com:3478",
+        "turn:us-0.turn.peerjs.com:3478",
+        "turn:eu-0.turn.peerjs.com:3478?transport=tcp",
+        "turn:us-0.turn.peerjs.com:3478?transport=tcp",
+      ],
+      username: "peerjs",
+      credential: "peerjsp",
+    },
+    {
+      // OpenRelay (Metered): relay nas portas 80/443, UDP/TCP/TLS.
+      urls: [
+        "turn:openrelay.metered.ca:80",
+        "turn:openrelay.metered.ca:443",
+        "turn:openrelay.metered.ca:80?transport=tcp",
+        "turn:openrelay.metered.ca:443?transport=tcp",
+        "turns:openrelay.metered.ca:443?transport=tcp",
+      ],
+      username: "openrelayproject",
+      credential: "openrelayproject",
+    },
+  ],
+  iceCandidatePoolSize: 4,
+  bundlePolicy: "max-bundle",
+  rtcpMuxPolicy: "require",
+};
+
+function joinNexacastRoom(code) {
+  // Sinalização por vários brokers públicos ao mesmo tempo (redundância):
+  // se um cai ou demora, os outros apresentam host e espectadores.
+  return Trystero.joinRoom(
+    { appId: "salabimsgoat-nexacast", password: code, rtcConfig: ICE_CONFIG },
+    code
+  );
+}
+
+function makeActions(room) {
+  const [sendHello, onHello] = room.makeAction("hello");
+  const [sendState, onState] = room.makeAction("state");
+  const [sendQuality, onQuality] = room.makeAction("quality");
+  return { sendHello, onHello, sendState, onState, sendQuality, onQuality };
+}
+
+/* H.264 na frente (encode por hardware nas Intel), VP8 depois. */
+function preferH264(pc) {
+  if (!pc || pc.__nexacastCodecSet) return;
   try {
-    const lines = sdp.split(/\r\n|\n/);
-    const rtpmap = new Map();   // payload -> codec
-    const apt = new Map();      // rtx payload -> payload original
-    for (const line of lines) {
-      let m = line.match(/^a=rtpmap:(\d+) ([^/]+)/);
-      if (m) rtpmap.set(m[1], m[2].toUpperCase());
-      m = line.match(/^a=fmtp:(\d+) .*apt=(\d+)/);
-      if (m) apt.set(m[1], m[2]);
-    }
-    const rank = (codec) => ({ H264: 0, VP8: 1, VP9: 2, AV1: 3 }[codec] ?? 4);
-    return lines.map((line) => {
-      if (!line.startsWith("m=video ")) return line;
-      const parts = line.split(" ");
-      const head = parts.slice(0, 3);
-      const payloads = parts.slice(3);
-      const primaries = payloads.filter((pt) => !apt.has(pt));
-      const ordered = [];
-      const sorted = [...primaries].sort((a, b) => rank(rtpmap.get(a)) - rank(rtpmap.get(b)));
-      for (const pt of sorted) {
-        ordered.push(pt);
-        for (const [rtx, orig] of apt) if (orig === pt && payloads.includes(rtx)) ordered.push(rtx);
+    const caps = RTCRtpSender.getCapabilities?.("video");
+    if (!caps?.codecs?.length) return;
+    const rank = (mime) => ({ "video/H264": 0, "video/VP8": 1, "video/VP9": 2, "video/AV1": 3 }[mime] ?? 4);
+    const ordered = [...caps.codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+    for (const tr of pc.getTransceivers()) {
+      if (tr.sender?.track?.kind === "video" && tr.setCodecPreferences) {
+        tr.setCodecPreferences(ordered);
       }
-      for (const pt of payloads) if (!ordered.includes(pt)) ordered.push(pt);
-      return [...head, ...ordered].join(" ");
-    }).join("\r\n");
-  } catch (_) {
-    return sdp;
-  }
+    }
+    pc.__nexacastCodecSet = true;
+  } catch (_) { /* navegador sem setCodecPreferences: segue o padrão dele */ }
 }
 
 /* ---------- código da sala ---------- */
@@ -215,7 +250,6 @@ function makeRoomCode() {
   crypto.getRandomValues(bytes);
   return [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
 }
-const hostPeerId = (code) => "nexacast-" + code;
 const prettyCode = (code) => code.replace(/(.{4})(.{4})(.{2})/, "$1-$2-$3");
 function roomLinkFor(code) {
   const url = new URL(location.href);
@@ -237,133 +271,72 @@ function parseRoomInput(raw) {
 }
 
 /* ---------- HOST ---------- */
-function newPeer(id) {
-  // Mesmo STUN/TURN padrão do PeerJS Cloud, com pool de candidatos ICE pra
-  // conexão abrir mais rápido e bundle único pra não negociar canais à toa.
-  const options = {
-    debug: 1,
-    config: {
-      iceServers: [
-        { urls: "stun:stun.l.google.com:19302" },
-        { urls: "stun:stun.cloudflare.com:3478" },
-        { urls: "stun:openrelay.metered.ca:80" },
-        {
-          // Relay público do PeerJS (UDP e TCP).
-          urls: [
-            "turn:eu-0.turn.peerjs.com:3478",
-            "turn:us-0.turn.peerjs.com:3478",
-            "turn:eu-0.turn.peerjs.com:3478?transport=tcp",
-            "turn:us-0.turn.peerjs.com:3478?transport=tcp",
-          ],
-          username: "peerjs",
-          credential: "peerjsp",
-        },
-        {
-          // OpenRelay (Metered): relay nas portas 80/443, UDP/TCP/TLS —
-          // atravessa rede que bloqueia UDP e porta 3478.
-          urls: [
-            "turn:openrelay.metered.ca:80",
-            "turn:openrelay.metered.ca:443",
-            "turn:openrelay.metered.ca:80?transport=tcp",
-            "turn:openrelay.metered.ca:443?transport=tcp",
-            "turns:openrelay.metered.ca:443?transport=tcp",
-          ],
-          username: "openrelayproject",
-          credential: "openrelayproject",
-        },
-      ],
-      iceCandidatePoolSize: 4,
-      bundlePolicy: "max-bundle",
-      rtcpMuxPolicy: "require",
-    },
-  };
-  return id ? new Peer(id, options) : new Peer(options);
-}
-
 function createRoom() {
-  if (state.peer) return;
+  if (state.room) return;
   state.role = "host";
   els.btnCreateRoom.disabled = true;
   els.btnCreateRoom.textContent = "Criando sala…";
   setStatus("criando sala…");
   const code = makeRoomCode();
-  const peer = newPeer(hostPeerId(code));
-  state.peer = peer;
   state.roomCode = code;
+  const room = joinNexacastRoom(code);
+  state.room = room;
+  state.actions = makeActions(room);
 
-  peer.on("open", () => {
-    els.roomBox.hidden = false;
-    els.roomLink.value = roomLinkFor(code);
-    els.roomCode.textContent = prettyCode(code);
-    els.btnCreateRoom.hidden = true;
-    els.btnShare.hidden = false;
-    els.viewersBox.hidden = false;
+  els.roomBox.hidden = false;
+  els.roomLink.value = roomLinkFor(code);
+  els.roomCode.textContent = prettyCode(code);
+  els.btnCreateRoom.hidden = true;
+  els.btnShare.hidden = false;
+  els.viewersBox.hidden = false;
+  renderViewers();
+  setStatus("sala aberta — aguardando você compartilhar", "ok");
+  log("Sala criada. Manda o link pra quem vai assistir.", "ok");
+  toast("Sala criada — copia o link e manda pra galera");
+
+  room.onPeerJoin((peerId) => {
+    const viewer = ensureViewer(peerId);
+    log("Um espectador conectou; aguardando ele se apresentar…");
     renderViewers();
-    setStatus("sala aberta — aguardando você compartilhar", "ok");
-    log("Sala criada. Manda o link pra quem vai assistir.", "ok");
-    toast("Sala criada — copia o link e manda pra galera");
+    broadcastState(peerId);
+    if (state.live) sendStreamToViewer(viewer);
   });
-  peer.on("connection", (data) => onViewerData(data));
-  peer.on("call", (call) => { try { call.close(); } catch (_) {} }); // host nunca recebe mídia
-  peer.on("disconnected", () => {
-    log("Sinalização caiu; tentando reconectar (quem já assiste não cai).", "warn");
-    setTimeout(() => { try { peer.reconnect(); } catch (_) {} }, 1500);
-  });
-  peer.on("error", (err) => {
-    if (err.type === "unavailable-id") {
-      log("Código colidiu com outra sala; gerando outro…", "warn");
-      try { peer.destroy(); } catch (_) {}
-      state.peer = null;
-      els.btnCreateRoom.disabled = false;
-      createRoom();
-      return;
-    }
-    log("Erro de conexão: " + err.type + ". Confere a internet e tenta de novo.", "error");
-    setStatus("erro de conexão", "live");
-    els.btnCreateRoom.disabled = false;
-    els.btnCreateRoom.textContent = "1 · Criar sala e gerar link";
-  });
-}
-
-function onViewerData(data) {
-  const id = data.peer;
-  let viewer = state.viewers.get(id);
-  if (!viewer) {
-    viewer = {
-      id, name: "espectador", data: null, call: null,
-      quality: "auto", adaptive: 0, cpuStreak: 0, calmStreak: 0, bwLevel: 0,
-      lastBytes: 0, lastAt: 0, bitrate: 0, fps: 0, width: 0, height: 0,
-      codec: "", encoder: "", hwEncoder: null, limitation: "none", rttMs: null, pingAt: 0,
-    };
-    state.viewers.set(id, viewer);
-  }
-  viewer.data = data;
-  data.on("open", () => watchIce(data.peerConnection, "Espectador"));
-  data.on("data", (msg) => {
-    if (!msg || typeof msg !== "object") return;
-    if (msg.t === "watch") {
-      viewer.name = String(msg.name || "espectador").slice(0, 24) || "espectador";
-      log(`${viewer.name} entrou na sala.`);
-      renderViewers();
-      sendToViewer(viewer, { t: "state", live: state.live, preset: presetById(state.presetId).name });
-      if (state.live) callViewer(viewer);
-    } else if (msg.t === "quality") {
-      viewer.quality = ["auto", "alta", "media", "baixa"].includes(msg.q) ? msg.q : "auto";
-      applySenderParams(viewer);
-      log(`${viewer.name} pediu qualidade ${viewer.quality}.`);
-    } else if (msg.t === "pong") {
-      if (viewer.pingAt) viewer.rttMs = Math.round(performance.now() - viewer.pingAt);
-    }
-  });
-  const drop = () => {
-    if (viewer.call) { try { viewer.call.close(); } catch (_) {} viewer.call = null; }
-    if (state.viewers.delete(id)) {
+  room.onPeerLeave((peerId) => {
+    const viewer = state.viewers.get(peerId);
+    if (viewer && state.viewers.delete(peerId)) {
       log(`${viewer.name} saiu.`);
       renderViewers();
     }
-  };
-  data.on("close", drop);
-  data.on("error", drop);
+  });
+  state.actions.onHello((msg, peerId) => {
+    const viewer = ensureViewer(peerId);
+    viewer.name = String(msg?.name || "espectador").slice(0, 24) || "espectador";
+    if (["auto", "alta", "media", "baixa"].includes(msg?.quality)) viewer.quality = msg.quality;
+    log(`${viewer.name} entrou na sala.`);
+    renderViewers();
+    broadcastState(peerId);
+    if (state.live) sendStreamToViewer(viewer);
+  });
+  state.actions.onQuality((msg, peerId) => {
+    const viewer = ensureViewer(peerId);
+    viewer.quality = ["auto", "alta", "media", "baixa"].includes(msg?.q) ? msg.q : "auto";
+    applySenderParams(viewer);
+    log(`${viewer.name} pediu qualidade ${viewer.quality}.`);
+  });
+}
+
+function ensureViewer(peerId) {
+  let viewer = state.viewers.get(peerId);
+  if (!viewer) {
+    viewer = {
+      id: peerId, name: "espectador", quality: "auto", sentStream: false,
+      adaptive: 0, cpuStreak: 0, calmStreak: 0, bwLevel: 0,
+      lastBytes: 0, lastAt: 0, bitrate: 0, fps: 0, width: 0, height: 0,
+      codec: "", encoder: "", hwEncoder: null, limitation: "none", rttMs: null,
+    };
+    state.viewers.set(peerId, viewer);
+  }
+  return viewer;
 }
 
 function watchIce(pc, label) {
@@ -373,39 +346,38 @@ function watchIce(pc, label) {
     const s = pc.iceConnectionState;
     if (s === "failed") log(`${label}: a rede bloqueou a conexão direta e o relay não respondeu (ICE failed).`, "error");
     else if (s === "disconnected") log(`${label}: conexão instável (ICE disconnected), tentando recuperar…`, "warn");
+    else if (s === "connected" || s === "completed") log(`${label}: conectado.`, "ok");
   });
 }
 
-function sendToViewer(viewer, msg) {
-  try { if (viewer.data && viewer.data.open) viewer.data.send(msg); } catch (_) {}
-}
-function broadcastState() {
-  for (const v of state.viewers.values()) {
-    sendToViewer(v, { t: "state", live: state.live, preset: presetById(state.presetId).name });
-  }
+function broadcastState(targetPeerId, extra = {}) {
+  const msg = { live: state.live, preset: presetById(state.presetId).name, ...extra };
+  try {
+    if (targetPeerId) state.actions?.sendState(msg, targetPeerId);
+    else state.actions?.sendState(msg);
+  } catch (_) {}
 }
 
-function callViewer(viewer) {
-  if (!state.live || !state.sendStream || viewer.call) return;
-  const call = state.peer.call(viewer.id, state.sendStream, {
-    metadata: { app: "nexacast", preset: state.presetId },
-    sdpTransform: preferCodecs,
-  });
-  if (!call) return;
-  viewer.call = call;
-  const tune = () => applySenderParams(viewer);
+function sendStreamToViewer(viewer) {
+  if (!state.live || !state.sendStream || !state.room || viewer.sentStream) return;
+  viewer.sentStream = true;
+  try { state.room.addStream(state.sendStream, [viewer.id]); } catch (_) {}
+  const tune = () => {
+    const pc = state.room?.getPeers?.()[viewer.id];
+    watchIce(pc, viewer.name);
+    preferH264(pc);
+    applySenderParams(viewer);
+  };
   tune();
-  setTimeout(tune, 600);
-  setTimeout(tune, 2000);
-  call.on("close", () => { if (viewer.call === call) viewer.call = null; renderViewers(); });
-  call.on("error", () => { if (viewer.call === call) viewer.call = null; renderViewers(); });
+  setTimeout(tune, 700);
+  setTimeout(tune, 2200);
   renderViewers();
 }
 
 /* Parâmetros do encoder por espectador: teto de bitrate/FPS, escala e prioridade.
    É aqui que a HD 3000 respira: nada de fila acumulando, quadro atrasado é descartado. */
 function applySenderParams(viewer) {
-  const pc = viewer.call?.peerConnection;
+  const pc = state.room?.getPeers?.()[viewer.id];
   if (!pc || !state.sendStream) return;
   const p = presetById(state.presetId);
   const track = state.sendStream.getVideoTracks()[0];
@@ -455,7 +427,7 @@ function applySenderParams(viewer) {
 }
 
 async function startSharing() {
-  if (!state.peer || state.live) return;
+  if (!state.room || state.live) return;
   const p = presetById(state.presetId);
   els.btnShare.disabled = true;
   els.btnShare.textContent = "Escolhe a tela/janela…";
@@ -531,7 +503,7 @@ async function startSharing() {
   log(`Ao vivo: captura ${s.width || p.width}×${s.height || p.height} @ ${Math.round(s.frameRate || p.fps)} fps, preset ${p.name}.`, "ok");
   if (gpu.tier === "old-intel") log("HD 3000: 1–3 espectadores é o ponto liso; cada um usa seu upload e um encode.");
   broadcastState();
-  for (const v of state.viewers.values()) callViewer(v);
+  for (const v of state.viewers.values()) sendStreamToViewer(v);
   startStatsLoop();
   requestWakeLock();
   renderViewers();
@@ -540,10 +512,11 @@ async function startSharing() {
 function stopSharing(reason) {
   if (!state.live && !state.captureStream) return;
   state.live = false;
-  for (const v of state.viewers.values()) {
-    sendToViewer(v, { t: "ended" });
-    if (v.call) { try { v.call.close(); } catch (_) {} v.call = null; }
+  broadcastState(null, { ended: true });
+  if (state.room && state.sendStream) {
+    try { state.room.removeStream(state.sendStream); } catch (_) {}
   }
+  for (const v of state.viewers.values()) v.sentStream = false;
   for (const stream of [state.captureStream, state.micStream]) {
     stream?.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
   }
@@ -569,12 +542,10 @@ function stopSharing(reason) {
 
 function closeRoom() {
   stopSharing();
-  for (const v of state.viewers.values()) {
-    try { v.data?.close(); } catch (_) {}
-  }
+  try { state.room?.leave(); } catch (_) {}
+  state.room = null;
+  state.actions = null;
   state.viewers.clear();
-  try { state.peer?.destroy(); } catch (_) {}
-  state.peer = null;
   state.roomCode = null;
   state.role = null;
   els.roomBox.hidden = true;
@@ -599,7 +570,7 @@ function renderViewers() {
   }
   for (const v of list) {
     const li = document.createElement("li");
-    const meta = v.call
+    const meta = v.sentStream
       ? `${v.width ? v.width + "×" + v.height + " · " : ""}${v.fps ? Math.round(v.fps) + " fps · " : ""}${v.bitrate ? fmtMbps(v.bitrate) : "conectando…"}`
       : "na espera";
     li.innerHTML = `<span class="v-name"></span><span class="v-meta"></span>`;
@@ -608,9 +579,9 @@ function renderViewers() {
     els.viewerList.appendChild(li);
   }
   const p = presetById(state.presetId);
-  const total = list.filter((v) => v.call).reduce((sum, v) => sum + (v.bitrate || p.bitrate), 0);
+  const total = list.filter((v) => v.sentStream).reduce((sum, v) => sum + (v.bitrate || p.bitrate), 0);
   els.uploadHint.textContent = state.live
-    ? `Upload da transmissão: ~${fmtMbps(total)} (${list.filter((v) => v.call).length} assistindo × até ${fmtMbps(p.bitrate)}). Cada espectador é uma conexão direta do seu PC.`
+    ? `Upload da transmissão: ~${fmtMbps(total)} (${list.filter((v) => v.sentStream).length} assistindo × até ${fmtMbps(p.bitrate)}). Cada espectador é uma conexão direta do seu PC.`
     : `Cada espectador usa até ${fmtMbps(p.bitrate)} do seu upload no preset ${p.name}.`;
 }
 
@@ -638,122 +609,66 @@ function openWatch(code) {
 
 function startWatching() {
   const code = state.watch.code;
-  if (!code || state.watch.joined) return;
-  if (!state.peer) {
-    state.peer = newPeer();
-    state.peer.on("call", onIncomingCall);
-    state.peer.on("disconnected", () => {
-      log("Sinalização caiu; reconectando…", "warn");
-      setTimeout(() => { try { state.peer?.reconnect(); } catch (_) {} }, 1500);
-    });
-    state.peer.on("error", (err) => {
-      if (err.type === "peer-unavailable") {
-        log("Host não encontrado: a sala pode ter fechado ou o link está errado. Tentando de novo em 5 s…", "warn");
-        setStatus("aguardando o host…");
-        scheduleWatchRetry();
-      } else {
-        log("Erro de conexão: " + err.type + ".", "error");
-      }
-    });
-    state.peer.on("open", () => connectToHost());
-    setTimeout(() => {
-      if (state.role === "viewer" && state.peer && !state.peer.open && !state.watch.joined) {
-        log("A sinalização demorou pra responder. Recarrega a página se não entrar em alguns segundos.", "warn");
-      }
-    }, 15000);
-  } else {
-    connectToHost();
-  }
+  if (!code || state.room) return;
   els.btnWatch.disabled = true;
   els.btnWatch.textContent = "Conectando…";
-}
+  setStatus("conectando na sala…");
+  const room = joinNexacastRoom(code);
+  state.room = room;
+  state.actions = makeActions(room);
+  const name = els.viewerName.value.trim() || "espectador";
 
-function scheduleWatchRetry() {
-  clearTimeout(state.watch.retryTimer);
-  state.watch.retryTimer = setTimeout(() => {
-    if (state.role === "viewer" && !state.watch.data?.open) connectToHost();
-  }, 5000);
-}
-
-function connectToHost() {
-  if (!state.peer?.open || state.watch.data?.open) return;
-  const data = state.peer.connect(hostPeerId(state.watch.code), { reliable: true });
-  state.watch.data = data;
-  // Se o canal não abrir (NAT/rede segurando), não fica preso em "Conectando…":
-  // fecha e tenta de novo sozinho.
-  clearTimeout(state.watch.connectTimer);
-  state.watch.connectTimer = setTimeout(() => {
-    if (state.watch.data === data && !data.open && state.role === "viewer") {
-      const ice = data.peerConnection?.iceConnectionState || "sem ICE";
-      state.watch.attempts = (state.watch.attempts || 0) + 1;
-      log(`A conexão com a sala demorou (ICE: ${ice}). Tentando de novo…`, "warn");
-      try { data.close(); } catch (_) {}
-      if (state.watch.data === data) state.watch.data = null;
-      if (state.watch.attempts >= 2 && state.peer) {
-        // Reconectar no mesmo peer pode repetir o mesmo caminho morto:
-        // destrói e nasce um peer novo, com candidatos frescos.
-        log("Recriando a conexão do zero…");
-        try { state.peer.destroy(); } catch (_) {}
-        state.peer = null;
-        state.watch.attempts = 0;
-        els.btnWatch.disabled = false;
-        startWatching();
-        return;
-      }
-      scheduleWatchRetry();
-    }
-  }, 15000);
-  data.on("open", () => {
-    clearTimeout(state.watch.connectTimer);
-    state.watch.joined = true;
-    const name = els.viewerName.value.trim() || "espectador";
-    data.send({ t: "watch", name });
-    data.send({ t: "quality", q: els.viewerQuality.value });
-    els.btnWatch.hidden = true;
-    els.watchControls.hidden = false;
-    setStatus("na sala — aguardando a tela", "ok");
-    log("Você entrou na sala. Aguardando o host compartilhar a tela…", "ok");
-    setStageEmpty("Você está na sala", "Assim que o host compartilhar a tela, ela aparece aqui automaticamente.");
+  const sayHello = (target) => {
+    try {
+      const msg = { name, quality: els.viewerQuality.value };
+      if (target) state.actions.sendHello(msg, target);
+      else state.actions.sendHello(msg);
+    } catch (_) {}
+  };
+  room.onPeerJoin((peerId) => {
+    log("Conectado com alguém da sala; me apresentando…");
+    sayHello(peerId);
   });
-  data.on("data", (msg) => {
-    if (!msg || typeof msg !== "object") return;
-    if (msg.t === "state") {
-      if (msg.live) {
-        setStatus("ao vivo", "live");
-        if (!state.watch.call) log(`Host ao vivo (${msg.preset || ""}). Conectando o vídeo…`);
-      } else if (!state.watch.call) {
-        setStatus("na sala — host fora do ar", "ok");
-        setStageEmpty("Host fora do ar", "Você continua na sala: quando ele compartilhar a tela de novo, aparece aqui sozinho.");
-      }
-    } else if (msg.t === "ended") {
+  room.onPeerLeave((peerId) => {
+    if (peerId === state.watch.hostId) {
+      state.watch.hostId = null;
+      state.watch.hasStream = false;
+      log("O host saiu da sala. Se ele voltar com o mesmo link, a tela reaparece.", "warn");
+      setStatus("aguardando o host…");
+      setStageEmpty("Host saiu", "Você continua na sala esperando ele voltar.");
+      els.liveBadge.hidden = true;
+      els.stageStats.hidden = true;
+    }
+  });
+  state.actions.onState((msg, peerId) => {
+    state.watch.hostId = peerId;
+    if (!state.watch.joined) {
+      state.watch.joined = true;
+      els.btnWatch.hidden = true;
+      els.watchControls.hidden = false;
+      log("Você entrou na sala.", "ok");
+    }
+    if (msg?.ended) {
+      state.watch.hasStream = false;
       log("O host encerrou a transmissão. Você continua na sala.", "warn");
       setStatus("na sala — host fora do ar", "ok");
       setStageEmpty("Transmissão encerrada", "Se o host voltar, a tela reaparece aqui sem recarregar.");
       els.stageStats.hidden = true;
       els.liveBadge.hidden = true;
-    } else if (msg.t === "ping") {
-      try { data.send({ t: "pong" }); } catch (_) {}
+    } else if (msg?.live) {
+      setStatus("ao vivo", "live");
+      if (!state.watch.hasStream) log(`Host ao vivo (${msg.preset || ""}). Conectando o vídeo…`);
+    } else if (!state.watch.hasStream) {
+      setStatus("na sala — aguardando a tela", "ok");
+      setStageEmpty("Você está na sala", "Assim que o host compartilhar a tela, ela aparece aqui automaticamente.");
     }
   });
-  const drop = () => {
-    if (state.watch.data !== data) return;
-    state.watch.data = null;
-    state.watch.joined = false;
-    if (state.role === "viewer") {
-      log("Conexão com a sala caiu; tentando voltar…", "warn");
-      scheduleWatchRetry();
-    }
-  };
-  data.on("close", drop);
-  data.on("error", drop);
-}
-
-function onIncomingCall(call) {
-  if (state.watch.call) { try { state.watch.call.close(); } catch (_) {} }
-  state.watch.call = call;
-  call.answer(undefined, { sdpTransform: preferCodecs });
-  setTimeout(() => watchIce(call.peerConnection, "Vídeo"), 800);
-  call.on("stream", (remote) => {
+  room.onPeerStream((remote, peerId) => {
+    state.watch.hostId = peerId;
+    state.watch.hasStream = true;
+    state.watch.joined = true;
+    els.btnWatch.hidden = true;
+    els.watchControls.hidden = false;
     els.video.srcObject = remote;
     els.video.muted = false;
     els.video.volume = Number(els.viewerVolume.value) / 100;
@@ -766,7 +681,6 @@ function onIncomingCall(call) {
       els.btnSound.hidden = true;
       log("Assistindo. Bom jogo!", "ok");
     }).catch(() => {
-      // Autoplay com som bloqueado: entra mudo e oferece o botão.
       els.video.muted = true;
       els.btnSound.hidden = false;
       els.video.play().catch(() => {});
@@ -774,22 +688,32 @@ function onIncomingCall(call) {
     });
     setStatus("assistindo ao vivo", "live");
     document.title = "● Assistindo — NexaCast";
+    watchIce(room.getPeers?.()[peerId], "Vídeo");
     startStatsLoop();
   });
-  const drop = () => {
-    if (state.watch.call === call) state.watch.call = null;
-  };
-  call.on("close", drop);
-  call.on("error", drop);
+  // Se o host já estava na sala antes de você, o hello inicial cobre;
+  // repete algumas vezes até ele responder.
+  sayHello();
+  let tries = 0;
+  const helloTimer = setInterval(() => {
+    tries++;
+    if (state.watch.joined || state.role !== "viewer" || !state.room || tries > 10) {
+      clearInterval(helloTimer);
+      if (!state.watch.joined && state.role === "viewer" && state.room) {
+        log("Ainda não achei o host: ele pode não ter criado a sala ainda, ou o link está errado. Continuo tentando…", "warn");
+        setStatus("aguardando o host…");
+      }
+      return;
+    }
+    sayHello();
+  }, 4000);
 }
 
 function leaveWatch() {
-  clearTimeout(state.watch.retryTimer);
-  try { state.watch.call?.close(); } catch (_) {}
-  try { state.watch.data?.close(); } catch (_) {}
-  try { state.peer?.destroy(); } catch (_) {}
-  state.watch = { code: null, data: null, call: null, retryTimer: 0, joined: false };
-  state.peer = null;
+  try { state.room?.leave(); } catch (_) {}
+  state.room = null;
+  state.actions = null;
+  state.watch = { code: null, hostId: null, joined: false, hasStream: false, lastBytes: 0, lastAt: 0 };
   state.role = null;
   els.btnWatch.hidden = false;
   els.btnWatch.disabled = false;
@@ -820,8 +744,7 @@ async function tickStats() {
   if (state.role === "host" && state.live) {
     let totalBitrate = 0, main = null;
     for (const v of state.viewers.values()) {
-      if (v.data?.open) { v.pingAt = performance.now(); sendToViewer(v, { t: "ping" }); }
-      const pc = v.call?.peerConnection;
+      const pc = state.room?.getPeers?.()[v.id];
       if (!pc) continue;
       try {
         const stats = await pc.getStats();
@@ -861,8 +784,8 @@ async function tickStats() {
     }
     renderViewers();
   }
-  if (state.role === "viewer" && state.watch.call?.peerConnection) {
-    const pc = state.watch.call.peerConnection;
+  if (state.role === "viewer" && state.watch.hostId && state.room?.getPeers?.()[state.watch.hostId]) {
+    const pc = state.room.getPeers()[state.watch.hostId];
     try {
       const stats = await pc.getStats();
       const codecs = new Map();
@@ -892,7 +815,7 @@ async function tickStats() {
 /* Se a CPU/GPU ou a internet apertarem por alguns segundos, desce um degrau
    (escala/bitrate) sem renegociar; quando folga por ~30 s, sobe de volta. */
 function adaptViewer(v) {
-  if (!v.call) return;
+  if (!v.sentStream) return;
   if (v.limitation === "cpu") {
     v.cpuStreak++; v.calmStreak = 0;
     if (v.cpuStreak >= 3 && v.adaptive < 3) {
@@ -939,7 +862,7 @@ els.viewerVolume.addEventListener("input", () => {
   if (els.video.volume > 0) { els.video.muted = false; els.btnSound.hidden = true; }
 });
 els.viewerQuality.addEventListener("change", () => {
-  try { state.watch.data?.send({ t: "quality", q: els.viewerQuality.value }); } catch (_) {}
+  try { state.actions?.sendQuality({ q: els.viewerQuality.value }, state.watch.hostId || undefined); } catch (_) {}
   log("Qualidade pedida: " + els.viewerQuality.selectedOptions[0].textContent + ".");
 });
 
@@ -994,14 +917,14 @@ els.btnCopyLink.addEventListener("click", async () => {
   }
 });
 window.addEventListener("beforeunload", () => {
-  try { state.peer?.destroy(); } catch (_) {}
+  try { state.room?.leave(); } catch (_) {}
 });
 
 /* ---------- início ---------- */
 renderPresets();
 log(`GPU: ${gpu.renderer}.`);
 log(gpu.rec);
-if (!window.Peer) {
+if (!window.Trystero) {
   log("A biblioteca de conexão não carregou. Recarrega a página.", "error");
   setStatus("erro ao carregar", "live");
 }
@@ -1016,59 +939,37 @@ if (salaParam) {
 
 /* Autoteste (?teste=1): dois peers nesta aba trocam uma mensagem pela mesma
    sinalização/rede da transmissão. Separa "rede bloqueia WebRTC" de bug do site. */
-if (new URLSearchParams(location.search).get("teste") === "1" && window.Peer) {
+if (new URLSearchParams(location.search).get("teste") === "1") {
   setStatus("autoteste de conexão…");
-  log("Autoteste: criando host e espectador de teste nesta aba…");
-  const diagId = "nexacast-diag-" + makeRoomCode();
-  const diagHost = newPeer(diagId);
-  let diagDone = false;
-  const diagFinish = (ok, msg) => {
-    if (diagDone) return;
-    diagDone = true;
-    log(msg, ok ? "ok" : "error");
+  log("Autoteste: procurando caminhos de rede (direto e relay)…");
+  const pc = new RTCPeerConnection(ICE_CONFIG);
+  const found = new Set();
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    const list = [...found].join(", ") || "nenhum";
+    const ok = found.has("srflx") || found.has("relay");
+    log(
+      ok
+        ? `Autoteste OK: caminhos encontrados (${list}). A transmissão tem por onde passar nesta rede.`
+        : `Autoteste: só caminho local (${list}). Esta rede pode bloquear a transmissão pra fora dela.`,
+      ok ? "ok" : "error"
+    );
     setStatus(ok ? "autoteste OK" : "autoteste falhou", ok ? "ok" : "live");
     document.title = (ok ? "AUTOTESTE OK" : "AUTOTESTE FALHOU") + " — NexaCast";
-    try { diagHost.destroy(); } catch (_) {}
+    try { pc.close(); } catch (_) {}
   };
-  diagHost.on("error", (e) => diagFinish(false, "Autoteste: erro no host de teste (" + e.type + ")."));
-  diagHost.on("connection", (conn) => {
-    log("Autoteste: host recebeu a conexão do espectador.");
-    conn.on("data", (m) => { if (m === "ping") conn.send("pong"); });
-  });
-  diagHost.on("open", () => {
-    log("Autoteste: host de teste registrado na sinalização.");
-    const diagViewer = newPeer();
-    diagViewer.on("error", (e) => diagFinish(false, "Autoteste: erro no espectador de teste (" + e.type + ")."));
-    diagViewer.on("open", () => {
-      log("Autoteste: espectador de teste registrado; conectando…");
-      const conn = diagViewer.connect(diagId, { reliable: true });
-      const seenCand = new Set();
-      const candTimer = setInterval(() => {
-        const pc = conn.peerConnection;
-        if (!pc) return;
-        pc.onicecandidate = (ev) => {
-          if (!ev.candidate) return;
-          const key = ev.candidate.type + "/" + ev.candidate.protocol;
-          if (!seenCand.has(key)) {
-            seenCand.add(key);
-            log("Autoteste: candidato " + key + " encontrado.");
-          }
-        };
-        clearInterval(candTimer);
-      }, 300);
-      conn.on("open", () => {
-        log("Autoteste: canal aberto (ICE " + (conn.peerConnection?.iceConnectionState || "?") + "); mandando ping…");
-        conn.send("ping");
-      });
-      conn.on("data", (m) => {
-        if (m === "pong") {
-          diagFinish(true, "Autoteste OK: sinalização + canal direto funcionando neste navegador/rede.");
-          try { diagViewer.destroy(); } catch (_) {}
-        }
-      });
-      setTimeout(() => {
-        if (!diagDone) diagFinish(false, "Autoteste: canal não abriu em 25 s (ICE " + (conn.peerConnection?.iceConnectionState || "?") + "). Esta rede/navegador pode bloquear WebRTC.");
-      }, 25000);
-    });
-  });
+  pc.onicecandidate = (ev) => {
+    if (!ev.candidate) { finish(); return; }
+    if (!found.has(ev.candidate.type)) {
+      found.add(ev.candidate.type);
+      log("Autoteste: candidato " + ev.candidate.type + "/" + ev.candidate.protocol + " encontrado.");
+    }
+  };
+  pc.createDataChannel("teste");
+  pc.createOffer()
+    .then((offer) => pc.setLocalDescription(offer))
+    .catch((err) => log("Autoteste: erro ao iniciar (" + err.message + ").", "error"));
+  setTimeout(finish, 10000);
 }

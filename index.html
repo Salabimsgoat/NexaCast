@@ -7,8 +7,6 @@
 <meta name="description" content="Sala de transmissão de tela por link, direto do seu PC, otimizada para GPUs antigas como Intel HD 3000 e para GPUs novas.">
 <meta name="theme-color" content="#0a0614">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://0.peerjs.com" crossorigin>
-<link rel="dns-prefetch" href="https://0.peerjs.com">
 <link rel="stylesheet" href="assets/app.css">
 </head>
 <body>
@@ -159,7 +157,14 @@
 
 <div class="toast" id="toast" hidden></div>
 
-<script src="assets/peerjs.min.js"></script>
-<script src="assets/app.js"></script>
+<script src="assets/mqtt.min.js"></script>
+<script type="importmap">{"imports":{"mqtt":"./assets/mqtt-shim.js"}}</script>
+<script type="module">
+import {joinRoom, selfId} from "./assets/trystero/mqtt.js";
+window.Trystero = {joinRoom, selfId};
+const s = document.createElement("script");
+s.src = "assets/app.js";
+document.body.appendChild(s);
+</script>
 </body>
 </html>
