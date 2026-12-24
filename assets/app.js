@@ -214,7 +214,7 @@ const ICE_CONFIG = {
    chave publicável). Só apresenta host e espectadores; o vídeo vai direto
    de PC pra PC e não passa por servidor nenhum. */
 const SUPABASE_RT = "wss://hnowtlwywxrhlfwhptfz.supabase.co/realtime/v1/websocket";
-const SUPABASE_KEY = "sb_publishable_x21un8hiWcpnhdC-weYQUA_lsIHjTQp";
+const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhub3d0bHd5d3hyaGxmd2hwdGZ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc3NDU4MDcsImV4cCI6MjExMzMyMTgwN30.ATwnLmEJzr-TYDGxKtXExMav-NA2yPUhAoqnpTLQHcY";
 
 function randomId() {
   const bytes = new Uint8Array(8);
