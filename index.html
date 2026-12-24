@@ -7,6 +7,8 @@
 <meta name="description" content="Sala de transmissão de tela por link, direto do seu PC, otimizada para GPUs antigas como Intel HD 3000 e para GPUs novas.">
 <meta name="theme-color" content="#0a0614">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://0.peerjs.com" crossorigin>
+<link rel="dns-prefetch" href="https://0.peerjs.com">
 <link rel="stylesheet" href="assets/app.css">
 </head>
 <body>
@@ -15,6 +17,11 @@
     <span class="brand-mark" aria-hidden="true"><span></span></span>
     <span class="brand-name">Nexa<strong>Cast</strong></span>
   </a>
+  <nav class="topnav" aria-label="Ações">
+    <button class="topnav-btn" id="navHost" type="button">Transmitir</button>
+    <button class="topnav-btn" id="navWatch" type="button">Assistir</button>
+    <a class="topnav-btn" href="?teste=1">Testar conexão</a>
+  </nav>
   <div class="topbar-right">
     <span class="chip chip-gpu" id="gpuChip" title="GPU detectada neste navegador">detectando GPU…</span>
     <span class="chip chip-status" id="statusChip"><i class="dot"></i><span id="statusText">pronto</span></span>

@@ -238,8 +238,26 @@ function parseRoomInput(raw) {
 
 /* ---------- HOST ---------- */
 function newPeer(id) {
-  // Sem `config` customizado: mantém STUN + TURN padrão do PeerJS Cloud.
-  return id ? new Peer(id, { debug: 1 }) : new Peer({ debug: 1 });
+  // Mesmo STUN/TURN padrão do PeerJS Cloud, com pool de candidatos ICE pra
+  // conexão abrir mais rápido e bundle único pra não negociar canais à toa.
+  const options = {
+    debug: 1,
+    config: {
+      iceServers: [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun.cloudflare.com:3478" },
+        {
+          urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"],
+          username: "peerjs",
+          credential: "peerjsp",
+        },
+      ],
+      iceCandidatePoolSize: 4,
+      bundlePolicy: "max-bundle",
+      rtcpMuxPolicy: "require",
+    },
+  };
+  return id ? new Peer(id, options) : new Peer(options);
 }
 
 function createRoom() {
@@ -894,6 +912,15 @@ els.viewerQuality.addEventListener("change", () => {
 });
 
 /* ---------- navegação ---------- */
+$("navHost").addEventListener("click", () => els.btnGoHost.click());
+$("navWatch").addEventListener("click", () => {
+  if (state.role === "host") closeRoom();
+  if (state.role === "viewer") leaveWatch();
+  showView("home");
+  setStageEmpty("Assistir a uma sala", "Cola o link que te mandaram no painel ao lado e entra — sem conta.");
+  setStatus("pronto");
+  els.joinInput.focus();
+});
 els.btnGoHost.addEventListener("click", () => {
   showView("host");
   setStageEmpty("Pronto pra transmitir", "Escolhe a qualidade (já deixei a recomendada pra sua GPU), cria a sala, manda o link e compartilha a tela.");
