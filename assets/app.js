@@ -240,7 +240,7 @@ class Signal {
     ws.onopen = () => {
       ws.send(JSON.stringify({
         topic: this.topic, event: "phx_join",
-        payload: { config: { broadcast: { self: false, ack: false }, presence: { key: "" } } },
+        payload: { config: { broadcast: { self: false, ack: false }, presence: { key: "" } }, access_token: SUPABASE_KEY },
         ref: String(++this.ref),
       }));
       this.heartbeat = setInterval(() => {
